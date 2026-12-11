@@ -246,6 +246,7 @@ private:
       HANDLE waits[2] = { stop_event_, buffer_event };
       UINT32 max_fill = buffer_frames * 3;
       int idle = 0;
+      ULONGLONG last_audio = GetTickCount64();
       for (;;) {
         DWORD w = WaitForMultipleObjects(2, waits, FALSE, 500);
         if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) break;
@@ -268,6 +269,21 @@ private:
         UINT32 got = ring_.pop((float*)pb, want_frames);
         if (got < want_frames) memset(pb + (size_t)got * 8, 0, ((size_t)want_frames - got) * 8);
         render->ReleaseBuffer(want_frames, 0);
+        ULONGLONG now = GetTickCount64();
+        if (got) last_audio = now;
+        if (now - last_audio < IDLE_STOP_MS) continue;
+        // The cable graph stays locked while any app holds an idle stream, and a running stream
+        // here keeps the target device busy (powercfg request). APOProcess pushes only valid
+        // buffers, so an empty ring means no audio: pause until frames arrive. Polling, because
+        // the RT thread must not make syscalls to signal an event.
+        client->Stop();
+        dbg(L"sink idle, stopped");
+        DWORD idle_wait;
+        while ((idle_wait = WaitForSingleObject(stop_event_, 10)) == WAIT_TIMEOUT && !ring_.fill()) {}
+        if (idle_wait != WAIT_TIMEOUT) break;
+        if (FAILED(client->Start())) { dbg(L"client restart failed, reopening"); break; }
+        dbg(L"sink resumed");
+        last_audio = GetTickCount64();
       }
     } while (false);
 
@@ -284,6 +300,7 @@ private:
 
   static const DWORD REOPEN_BACKSTOP_MS = 30000;
   static const int STALL_TICKS = 4;  // x 500ms wait
+  static const ULONGLONG IDLE_STOP_MS = 5000;
 
   StereoRing ring_;
   DeviceWatch watch_;
